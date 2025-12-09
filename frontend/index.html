@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>İlaç Prospektüs Sistemi</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>🏥 İlaç Prospektüs Sistemi</h1>
+            <p>İlaç etkileşimlerini kontrol edin</p>
+        </header>
+
+        <main>
+            <!-- Ana Menü -->
+            <div class="main-menu" id="mainMenu">
+                <h2>Sorgulama Yöntemi Seçin</h2>
+                <div class="menu-buttons">
+                    <button onclick="showMedicineList()" class="menu-button">
+                        <div class="menu-icon">📋</div>
+                        <h3>İlaç Listeleri</h3>
+                        <p>Kayıtlı ilaçlar arasından seçim yapın</p>
+                    </button>
+                    
+                    <button onclick="showPdfUpload()" class="menu-button">
+                        <div class="menu-icon">📄</div>
+                        <h3>İlaç Prospektüsüyle Etkileşim Sorgula</h3>
+                        <p>PDF prospektüs yükleyerek analiz edin</p>
+                    </button>
+                </div>
+            </div>
+
+            <!-- İlaç Listesi -->
+            <div class="medicine-list" id="medicineListSection" style="display: none;">
+                <h2>İlaç Listesi</h2>
+                <div id="medicineListContainer">
+                    <p class="loading">Yükleniyor...</p>
+                </div>
+                <button onclick="showMainMenu()" class="back-button">← Ana Menüye Dön</button>
+            </div>
+
+            <!-- PDF Upload Bölümü -->
+            <div class="pdf-upload-section" id="pdfUploadSection" style="display: none;">
+                <h2>📄 Prospektüs Analizi</h2>
+                <div class="upload-container">
+                    <div class="upload-area" id="uploadArea">
+                        <div class="upload-icon">📁</div>
+                        <h3>PDF Prospektüs Yükleyin</h3>
+                        <p>Dosyayı sürükleyip bırakın veya tıklayarak seçin</p>
+                        <input type="file" id="pdfFile" accept=".pdf" style="display: none;">
+                        <button onclick="document.getElementById('pdfFile').click()" class="upload-button">
+                            Dosya Seç
+                        </button>
+                    </div>
+                    
+                    <div class="analysis-result" id="analysisResult" style="display: none;">
+                        <h3>Analiz Sonuçları</h3>
+                        <div id="analysisContent"></div>
+                    </div>
+                    
+                    <div class="loading-spinner" id="loadingSpinner" style="display: none;">
+                        <div class="spinner"></div>
+                        <p>PDF analiz ediliyor, lütfen bekleyin...</p>
+                    </div>
+                </div>
+                <button onclick="showMainMenu()" class="back-button">← Ana Menüye Dön</button>
+            </div>
+
+            <!-- İlaç Detayları -->
+            <div class="medicine-details" id="medicineDetails" style="display: none;">
+                <h2>İlaç Detayları</h2>
+                <div class="detail-content">
+                    <h3 id="medicineName"></h3>
+                    
+                    <div class="section">
+                        <h4>📋 Etken Maddeler</h4>
+                        <table id="activeIngredientsTable">
+                            <thead>
+                                <tr>
+                                    <th>#</th>
+                                    <th>Etken Madde</th>
+                                </tr>
+                            </thead>
+                            <tbody id="activeIngredientsBody">
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <div class="section">
+                        <h4>⚠️ Beraber Kullanılmaması Gereken İlaçlar</h4>
+                        <table id="interactionsTable">
+                            <thead>
+                                <tr>
+                                    <th>#</th>
+                                    <th>İlaç Adı</th>
+                                </tr>
+                            </thead>
+                            <tbody id="interactionsBody">
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <button onclick="backToList()" class="back-button">← İlaç Listesine Dön</button>
+                </div>
+            </div>
+        </main>
+
+        <footer>
+            <p>© 2025 ProspeX - İlaç Prospektüs Sistemi</p>
+        </footer>
+    </div>
+
+    <script src="script.js"></script>
+</body>
+</html>
