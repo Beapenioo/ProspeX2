@@ -3,6 +3,7 @@ from bs4 import BeautifulSoup
 import time
 import json
 import os
+import re
 from urllib.parse import urljoin
 
 class TITCKScraper:
@@ -20,51 +21,38 @@ class TITCKScraper:
         })
         self.pdf_folder = os.path.join(os.path.dirname(__file__), '..', 'İlaçlar')
         os.makedirs(self.pdf_folder, exist_ok=True)
+        
+        # Data klasörünü oluştur
+        self.data_folder = os.path.join(os.path.dirname(__file__), '..', 'data')
+        os.makedirs(self.data_folder, exist_ok=True)
     
     def get_csrf_token(self):
         """CSRF token'ını al"""
         try:
             response = self.session.get(f"{self.base_url}/kubkt")
-            
-            # Debug: HTML'i kaydet
-            debug_file = 'debug_page_source.html'
-            with open(debug_file, 'w', encoding='utf-8') as f:
-                f.write(response.text)
-            print(f"📄 Debug: HTML kaydedildi -> {debug_file}")
-            
             soup = BeautifulSoup(response.text, 'html.parser')
             
-            # 1. Yöntem: Meta tag
+            # Meta tag'den al
             csrf_meta = soup.find('meta', {'name': 'csrf-token'})
             if csrf_meta:
-                token = csrf_meta.get('content')
-                print(f"✅ CSRF token bulundu (meta): {token[:20]}...")
-                return token
+                return csrf_meta.get('content')
             
-            # 2. Yöntem: Input field
+            # Input field'dan al
             csrf_input = soup.find('input', {'name': '_token'})
             if csrf_input:
-                token = csrf_input.get('value')
-                print(f"✅ CSRF token bulundu (input): {token[:20]}...")
-                return token
+                return csrf_input.get('value')
             
-            # 3. Yöntem: Script içinde
+            # Script içinden al
             scripts = soup.find_all('script')
             for script in scripts:
                 if script.string and '_token' in script.string:
-                    # Token'ı regex ile çek
-                    import re
                     match = re.search(r'_token["\s:]+([a-zA-Z0-9]{40,})', script.string)
                     if match:
-                        token = match.group(1)
-                        print(f"✅ CSRF token bulundu (script): {token[:20]}...")
-                        return token
+                        return match.group(1)
             
-            print("⚠️ CSRF token bulunamadı! HTML dosyasını kontrol et.")
             return None
-            
         except Exception as e:
-            print(f"❌ CSRF token hatası: {str(e)}")
+            print(f"❌ Token hatası: {str(e)}")
             return None
     
     def extract_pdf_link(self, html_cell):
@@ -81,15 +69,10 @@ class TITCKScraper:
     def scrape_ajax_data(self, start=0, length=100):
         """AJAX endpoint'inden veri çek"""
         try:
-            # İlk önce ana sayfayı ziyaret et (cookie için)
             self.session.get(f"{self.base_url}/kubkt")
-            
-            # Token'ı al
             token = self.get_csrf_token()
+            
             if not token:
-                print("❌ Token alınamadı!")
-                print("💡 Alternatif: Token olmadan deneniyor...")
-                # Token olmadan dene
                 token = ""
             
             payload = {
@@ -102,32 +85,13 @@ class TITCKScraper:
                 'order[0][dir]': 'asc'
             }
             
-            print(f"📤 POST isteği gönderiliyor: start={start}, length={length}")
-            
-            response = self.session.post(
-                self.ajax_url,
-                data=payload,
-                timeout=30
-            )
-            
-            print(f"📥 Yanıt: HTTP {response.status_code}")
+            response = self.session.post(self.ajax_url, data=payload, timeout=30)
             
             if response.status_code == 200:
-                try:
-                    data = response.json()
-                    print(f"✅ JSON parse edildi, {len(data.get('data', []))} kayıt")
-                    return data
-                except json.JSONDecodeError:
-                    print(f"❌ JSON parse hatası: {response.text[:200]}")
-                    return None
-            else:
-                print(f"❌ HTTP {response.status_code}: {response.text[:500]}")
-                return None
-                
+                return response.json()
+            return None
         except Exception as e:
             print(f"❌ AJAX hatası: {str(e)}")
-            import traceback
-            traceback.print_exc()
             return None
     
     def download_pdf(self, pdf_url, medicine_name, pdf_type='kub'):
@@ -148,12 +112,11 @@ class TITCKScraper:
                 return {'success': True, 'path': pdf_path, 'skipped': False}
             else:
                 return {'success': False, 'error': f'HTTP {response.status_code}'}
-                
         except Exception as e:
             return {'success': False, 'error': str(e)}
     
     def scrape_all(self, max_records=None):
-        """Tüm ilaçları scrape et ve PDF'leri indir"""
+        """Tüm ilaçları scrape et"""
         print("\n" + "="*70)
         print("🚀 TİTCK SCRAPER BAŞLATILDI")
         print("="*70 + "\n")
@@ -166,6 +129,7 @@ class TITCKScraper:
         total_skipped = 0
         total_errors = 0
         
+        # İlk batch'i çek
         first_batch = self.scrape_ajax_data(start=0, length=batch_size)
         
         if not first_batch or 'recordsTotal' not in first_batch:
@@ -175,80 +139,98 @@ class TITCKScraper:
         total_records = first_batch['recordsTotal']
         print(f"📊 Toplam {total_records} ilaç bulundu\n")
         
-        # max_records ayarlanmışsa, batch_size'ı ona göre ayarla
         if max_records:
             total_records = min(total_records, max_records)
-            batch_size = min(batch_size, max_records)  # ← YENİ: batch_size'ı da sınırla
+            batch_size = min(batch_size, max_records)
             print(f"🔧 TEST MODU: {total_records} ilaç çekilecek\n")
         
+        page = 0
         while start < total_records:
-            print(f"\n📥 Sayfa: {start}-{min(start + batch_size, total_records)} / {total_records}")
-            
-            # Kalan kayıt sayısını hesapla
+            page += 1
             remaining = total_records - start
-            current_batch_size = min(batch_size, remaining)  # ← YENİ: Kalan kayıt sayısını hesapla
+            current_batch_size = min(batch_size, remaining)
+            
+            print(f"\n📥 Sayfa {page}: {start}-{min(start + current_batch_size, total_records)} / {total_records}")
             
             data = self.scrape_ajax_data(start=start, length=current_batch_size)
             
             if not data or 'data' not in data:
-                print("⚠️ Veri alınamadı, devam ediliyor...")
+                print("⚠️ Veri alınamadı")
                 start += current_batch_size
                 continue
             
-            for row in data['data']:
+            print(f"   ✅ {len(data['data'])} kayıt alındı")
+            
+            for i, row in enumerate(data['data'], 1):
+                # Verileri al
                 medicine = {
-                    'ilac_adi': row['name'],
-                    'etken_madde': row['element'],
-                    'firma': row['firmName'],
+                    'ilac_adi': row.get('name', ''),
+                    'etken_madde': row.get('element', ''),
+                    'firma': row.get('firmName', ''),
                     'kub_tarih': row.get('confirmationDateKub', ''),
                     'kt_tarih': row.get('confirmationDateKt', ''),
-                    'kub_pdf': self.extract_pdf_link(row.get('documentPathKub', '')),
-                    'kt_pdf': self.extract_pdf_link(row.get('documentPathKt', '')),
+                    'kub_pdf_url': self.extract_pdf_link(row.get('documentPathKub', '')),
+                    'kt_pdf_url': self.extract_pdf_link(row.get('documentPathKt', '')),
                     'kub_downloaded': False,
-                    'kt_downloaded': False
+                    'kt_downloaded': False,
+                    'kub_path': None,
+                    'kt_path': None
                 }
                 
-                print(f"  💊 {medicine['ilac_adi'][:50]}")
+                print(f"   {i}. 💊 {medicine['ilac_adi'][:60]}")
                 
-                if medicine['kub_pdf']:
-                    result = self.download_pdf(medicine['kub_pdf'], medicine['ilac_adi'], 'kub')
+                # Küb PDF indir
+                if medicine['kub_pdf_url']:
+                    result = self.download_pdf(medicine['kub_pdf_url'], medicine['ilac_adi'], 'kub')
                     if result['success']:
                         medicine['kub_downloaded'] = True
                         medicine['kub_path'] = result['path']
-                        if result.get('skipped'):
-                            total_skipped += 1
-                        else:
-                            print("    ✅ Küb PDF indirildi")
+                        if not result.get('skipped'):
+                            print(f"      ✅ Küb PDF indirildi")
                             total_downloaded_kub += 1
+                        else:
+                            total_skipped += 1
                     else:
-                        print(f"    ❌ Küb PDF hatası: {result.get('error')}")
+                        print(f"      ❌ Küb hatası: {result.get('error')}")
                         total_errors += 1
-                    time.sleep(0.5)
+                    time.sleep(0.3)
                 
-                if medicine['kt_pdf']:
-                    result = self.download_pdf(medicine['kt_pdf'], medicine['ilac_adi'], 'kt')
+                # Kt PDF indir
+                if medicine['kt_pdf_url']:
+                    result = self.download_pdf(medicine['kt_pdf_url'], medicine['ilac_adi'], 'kt')
                     if result['success']:
                         medicine['kt_downloaded'] = True
                         medicine['kt_path'] = result['path']
-                        if result.get('skipped'):
-                            total_skipped += 1
-                        else:
-                            print("    ✅ Kt PDF indirildi")
+                        if not result.get('skipped'):
+                            print(f"      ✅ Kt PDF indirildi")
                             total_downloaded_kt += 1
+                        else:
+                            total_skipped += 1
                     else:
-                        print(f"    ❌ Kt PDF hatası: {result.get('error')}")
+                        print(f"      ❌ Kt hatası: {result.get('error')}")
                         total_errors += 1
-                    time.sleep(0.5)
+                    time.sleep(0.3)
                 
                 all_medicines.append(medicine)
             
-            start += current_batch_size  # ← YENİ: current_batch_size kullan
+            start += current_batch_size
             time.sleep(1)
         
-        output_file = os.path.join(os.path.dirname(__file__), '..', 'data', 'titck_scrape.json')
+        # JSON olarak kaydet
+        output_file = os.path.join(self.data_folder, 'titck_medicines.json')
         with open(output_file, 'w', encoding='utf-8') as f:
             json.dump(all_medicines, f, ensure_ascii=False, indent=2)
         
+        # CSV olarak da kaydet
+        import csv
+        csv_file = os.path.join(self.data_folder, 'titck_medicines.csv')
+        if all_medicines:
+            with open(csv_file, 'w', newline='', encoding='utf-8-sig') as f:
+                writer = csv.DictWriter(f, fieldnames=all_medicines[0].keys())
+                writer.writeheader()
+                writer.writerows(all_medicines)
+        
+        # Özet
         print("\n" + "="*70)
         print("📊 ÖZET")
         print("="*70)
@@ -256,8 +238,9 @@ class TITCKScraper:
         print(f"📥 Yeni Küb PDF: {total_downloaded_kub}")
         print(f"📥 Yeni Kt PDF: {total_downloaded_kt}")
         print(f"⏭️  Atlanılan: {total_skipped}")
-        print(f"❌ Hata: {total_errors}")
-        print(f"💾 JSON: {output_file}")
+        print(f"❌ Hatalar: {total_errors}")
+        print(f"\n💾 JSON: {output_file}")
+        print(f"📊 CSV: {csv_file}")
         print(f"📁 PDF Klasörü: {self.pdf_folder}")
         print("="*70 + "\n")
         
@@ -266,7 +249,7 @@ class TITCKScraper:
 if __name__ == '__main__':
     scraper = TITCKScraper()
     
-    print("⚠️  TEST MODU: İlk 10 ilaç scraped olacak")
+    print("⚠️  TEST MODU: İlk 5 ilaç scraped olacak")
     print("Tüm ilaçlar için: scraper.scrape_all(max_records=None)\n")
     
-    results = scraper.scrape_all(max_records=5)  # Daha küçük test
+    results = scraper.scrape_all(max_records=5)
