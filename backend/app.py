@@ -1,60 +1,73 @@
-from flask import Flask, jsonify, send_from_directory, request
+from flask import Flask, jsonify, request
 from flask_cors import CORS
 import os
 from dotenv import load_dotenv
 import PyPDF2
 from openai import OpenAI
+import json
+import traceback
 
-# .env dosyasını yükle
 load_dotenv()
 
 app = Flask(__name__)
 CORS(app)
 
-# Upload klasörü ayarları
-UPLOAD_FOLDER = os.path.join(os.path.dirname(__file__), 'uploads')
-ALLOWED_EXTENSIONS = {'pdf'}
-app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
-app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max
-
 # OpenAI client
 openai_api_key = os.getenv('OPENAI_API_KEY')
 client = OpenAI(api_key=openai_api_key) if openai_api_key and openai_api_key != 'your_openai_api_key_here' else None
 
-# Veri dosyasının yolu
-DATA_FILE = os.path.join(os.path.dirname(__file__), '..', 'data', 'ilaclar.txt')
+# JSON dosyası yolu
+JSON_FILE = os.path.join(os.path.dirname(__file__), '..', 'data', 'titck_medicines.json')
+
+ILACLAR_DIR = os.path.join(os.path.dirname(__file__), '..', 'İlaçlar')
+
+def resolve_pdf_path(stored_path: str):
+    """Verilen kaydedilmiş PDF yolu geçersizse, mevcut proje yapısına göre düzelt.
+    1) Yol geçerliyse olduğu gibi döndür
+    2) Değilse, sadece dosya adını al ve İlaçlar/ klasöründe ara
+    3) Bulamazsak None döndür
+    """
+    try:
+        if stored_path and os.path.exists(stored_path):
+            return stored_path
+    except Exception:
+        pass
+    try:
+        basename = os.path.basename(stored_path) if stored_path else None
+        if basename:
+            candidate = os.path.join(ILACLAR_DIR, basename)
+            if os.path.exists(candidate):
+                return candidate
+    except Exception:
+        pass
+    return None
 
 def load_medicines():
-    """Text dosyasından ilaç verilerini yükle"""
-    medicines = []
-    
+    """JSON dosyasından TİTCK ilaç verilerini yükle"""
     try:
-        with open(DATA_FILE, 'r', encoding='utf-8') as f:
-            for line in f:
-                line = line.strip()
-                # Boş satırları ve yorum satırlarını atla
-                if not line or line.startswith('#'):
-                    continue
-                
-                # Veriyi parse et
-                parts = line.split('|')
-                if len(parts) == 3:
-                    medicine = {
-                        'name': parts[0].strip(),
-                        'active_ingredients': [x.strip() for x in parts[1].split(',')],
-                        'interactions': [x.strip() for x in parts[2].split(',')]
-                    }
-                    medicines.append(medicine)
+        with open(JSON_FILE, 'r', encoding='utf-8') as f:
+            medicines_data = json.load(f)
+        
+        # Frontend formatına dönüştür
+        medicines = []
+        for med in medicines_data:
+            medicines.append({
+                'name': med['ilac_adi'],
+                'active_ingredient': med['etken_madde'],
+                'company': med['firma'],
+                'kub_pdf': med.get('kub_path'),
+                'kt_pdf': med.get('kt_path'),
+                'kub_downloaded': med.get('kub_downloaded', False),
+                'kt_downloaded': med.get('kt_downloaded', False)
+            })
+        
+        return medicines
     except FileNotFoundError:
-        print(f"Veri dosyası bulunamadı: {DATA_FILE}")
+        print(f"❌ JSON dosyası bulunamadı: {JSON_FILE}")
+        return []
     except Exception as e:
-        print(f"Veri yüklenirken hata: {str(e)}")
-    
-    return medicines
-
-def allowed_file(filename):
-    """Dosya uzantısı kontrolü"""
-    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+        print(f"❌ Veri yüklenirken hata: {str(e)}")
+        return []
 
 def extract_text_from_pdf(pdf_path):
     """PDF'den metin çıkar"""
@@ -63,151 +76,327 @@ def extract_text_from_pdf(pdf_path):
             pdf_reader = PyPDF2.PdfReader(file)
             text = ""
             for page in pdf_reader.pages:
-                text += page.extract_text() + "\n"
+                # PyPDF2 extract_text() bazı sayfalarda None döndürebilir
+                extracted = page.extract_text()
+                text += (extracted or "") + "\n"
             return text
     except Exception as e:
         raise Exception(f"PDF okuma hatası: {str(e)}")
 
-def analyze_with_gpt(prospectus_text):
-    """ChatGPT ile prospektüs analizi"""
+def analyze_drug_interactions(medicine1_name, medicine1_text, medicine2_name, medicine2_text):
+    """
+    İki ilacın prospektüsünü analiz ederek etkileşim riskini belirle
+    """
     if not client:
         return {
-            'error': 'OpenAI API key bulunamadı. Lütfen .env dosyasına OPENAI_API_KEY ekleyin.',
-            'active_ingredients': [],
-            'interactions': [],
-            'contraindications': []
+            'error': 'OpenAI API key bulunamadı',
+            'risk_level': 'unknown',
+            'mechanism': '',
+            'clinical_outcome': '',
+            'action': ''
         }
     
     try:
         prompt = f"""
-Aşağıdaki ilaç prospektüsünü analiz et ve şu bilgileri JSON formatında çıkar:
+Sen bir klinik farmakoloji uzmanısın. Aşağıdaki iki ilacın prospektüslerini analiz et ve etkileşim riskini belirle.
 
-1. Etken maddeler (active_ingredients): İlacın içerdiği ana etken maddeler
-2. İlaç etkileşimleri (drug_interactions): Beraber kullanılmaması gereken ilaçlar
-3. Kontrendikasyonlar (contraindications): Kullanılmaması gereken durumlar
+İLAÇ 1: {medicine1_name}
+PROSPEKTÜsÜ:
+{medicine1_text[:3000]}
 
-Prospektüs:
-{prospectus_text[:4000]}
+İLAÇ 2: {medicine2_name}
+PROSPEKTÜSÜ:
+{medicine2_text[:3000]}
 
-SADECE JSON formatında yanıt ver, başka hiçbir açıklama ekleme:
+GÖREV:
+1. Bu iki FARKLI ilaç arasında etkileşim var mı? (İlaç adlarını kontrol et - eğer aynısıysa kontradikasyon!)
+2. Risk seviyesi nedir? (minor/moderate/major/contraindicated)
+3. Etkileşim mekanizması nedir? (varsa)
+4. Klinik sonuç nedir?
+5. Önerilen aksiyon nedir?
+
+SADECE JSON formatında yanıt ver:
 {{
-  "active_ingredients": ["etken1", "etken2"],
-  "drug_interactions": ["ilaç1", "ilaç2"],
-  "contraindications": ["durum1", "durum2"]
+  "interaction_exists": true/false,
+  "same_drug": false,
+  "risk_level": "minor" veya "moderate" veya "major" veya "contraindicated",
+  "mechanism": "Etkileşim mekanizması açıklaması veya 'Etkileşim yok'",
+  "clinical_outcome": "Klinik sonuç veya 'Uygun kombinasyon'",
+  "action": "Önerilen aksiyon",
+  "references": ["İlaç etkileşeni bölümden alınan bilgiler"]
 }}
+
+ÖNEMLİ: 
+- risk_level sadece şu değerlerden biri olabilir: "minor", "moderate", "major", "contraindicated"
+- Eğer aynı ilacsa same_drug: true olmalı
+- İlaçlar farklıysa ama etkileşim yoksa interaction_exists: false, risk_level: "minor"
 """
         
         response = client.chat.completions.create(
             model="gpt-4o-mini",
             messages=[
-                {"role": "system", "content": "Sen bir tıbbi asistansın. İlaç prospektüslerini analiz ederek önemli bilgileri JSON formatında çıkarıyorsun. Yanıtlarını SADECE geçerli JSON formatında ver, başka hiçbir açıklama ekleme."},
+                {"role": "system", "content": "Sen bir klinik farmakoloji uzmanısın. İlaç prospektüslerini analiz ederek ilaç etkileşimlerini değerlendiriyorsun. Yanıtlarını SADECE geçerli JSON formatında ver. Eğer iki ilaç AYNIYSA ve sadece dozları farklıysa, bu kontradikasyon olarak işaretle."},
                 {"role": "user", "content": prompt}
             ],
-            temperature=0.3,
-            max_tokens=1000,
+            temperature=0.2,
+            max_tokens=1500,
             response_format={"type": "json_object"}
         )
         
-        # JSON parse et
-        import json
         content = response.choices[0].message.content.strip()
-        
-        # JSON temizleme (ekstra karakterleri kaldır)
-        if content.startswith('```json'):
-            content = content[7:]
-        if content.startswith('```'):
-            content = content[3:]
-        if content.endswith('```'):
-            content = content[:-3]
-        content = content.strip()
-        
         result = json.loads(content)
         return result
         
     except Exception as e:
         return {
-            'error': f'ChatGPT analiz hatası: {str(e)}',
-            'active_ingredients': [],
-            'drug_interactions': [],
-            'contraindications': []
+            'error': f'Analiz hatası: {str(e)}',
+            'risk_level': 'unknown',
+            'mechanism': '',
+            'clinical_outcome': '',
+            'action': ''
         }
 
 @app.route('/')
 def home():
-    """Ana sayfa"""
     return jsonify({
-        'message': 'İlaç Prospektüs API',
+        'message': 'İlaç Etkileşim Analiz API',
         'endpoints': {
             '/api/medicines': 'Tüm ilaçları listele',
-            '/api/medicines/<name>': 'Belirli bir ilacın detaylarını getir',
-            '/api/analyze-pdf': 'PDF prospektüs analizi (POST)'
+            '/api/check-interaction': 'İki ilaç arasında etkileşim kontrol et (POST)',
+            '/api/demo-interactions': 'Demo: Bilinen etkileşim örnekleri'
         }
+    })
+
+@app.route('/api/demo-interactions')
+def demo_interactions():
+    """Demo: Bilinen ilaç etkileşim örnekleri"""
+    return jsonify({
+        'success': True,
+        'demo_examples': [
+            {
+                'risk_level': 'major',
+                'color': 'red',
+                'medicine1': 'Warfarin (Kan Sulandırıcı)',
+                'medicine2': 'Aspirin (NSAID)',
+                'mechanism': 'Her ikisi de trombosit agregasyonu inhibe eder',
+                'clinical_outcome': 'Kanama riski artar',
+                'action': 'Kaçınılmalı veya yakından izlenmelidir',
+                'test_note': 'Türkiye\'deki veride bu ilaçlar yok. Verideki benzer kombinasyonları deneyin.'
+            },
+            {
+                'risk_level': 'moderate',
+                'color': 'yellow',
+                'medicine1': 'Metoprolol (Beta Blokeri)',
+                'medicine2': 'Verapamil (Kalsiyum Antagonisti)',
+                'mechanism': 'Her ikisi AV iletişim hızını azaltır',
+                'clinical_outcome': 'Bradikardi, hipotansiyon riski',
+                'action': 'Doza göre ayarlama gerekebilir',
+                'test_note': 'Verideki ilaçlardan birini seçip test edin'
+            },
+            {
+                'risk_level': 'minor',
+                'color': 'green',
+                'medicine1': 'Paracetamol (Ateş Düşürücü)',
+                'medicine2': 'Vitamin C (Takviye)',
+                'mechanism': 'Önemli etkileşim yok',
+                'clinical_outcome': 'Güvenli kombinasyon',
+                'action': 'Birlikte kullanılabilir',
+                'test_note': 'Verideki kombinasyonlar genellikle bu seviye çıkıyor'
+            }
+        ],
+        'note': 'Frontend\'den test etmek için: ABİLİFY 10 MG TABLET + ABİZOL 10 MG TABLET gibi aynı ilacın farklı formlarını deneyin.'
     })
 
 @app.route('/api/medicines')
 def get_medicines():
-    """Tüm ilaçları listele"""
+    """TİTCK'dan çekilen ilaçları listele"""
     medicines = load_medicines()
-    return jsonify(medicines)
+    return jsonify({
+        'success': True,
+        'count': len(medicines),
+        'medicines': medicines
+    })
 
-@app.route('/api/medicines/<name>')
-def get_medicine(name):
-    """Belirli bir ilacın detaylarını getir"""
-    medicines = load_medicines()
-    
-    # İlacı bul (büyük-küçük harf duyarsız)
-    for medicine in medicines:
-        if medicine['name'].lower() == name.lower():
-            return jsonify(medicine)
-    
-    return jsonify({'error': 'İlaç bulunamadı'}), 404
-
-@app.route('/api/analyze-pdf', methods=['POST'])
-def analyze_pdf():
-    """PDF prospektüs yükle ve analiz et"""
-    
-    # Dosya var mı kontrol et
-    if 'file' not in request.files:
-        return jsonify({'error': 'Dosya bulunamadı'}), 400
-    
-    file = request.files['file']
-    
-    if file.filename == '':
-        return jsonify({'error': 'Dosya seçilmedi'}), 400
-    
-    if not allowed_file(file.filename):
-        return jsonify({'error': 'Sadece PDF dosyaları kabul edilir'}), 400
-    
+@app.route('/api/check-interaction', methods=['POST'])
+def check_interaction():
+    """
+    İki ilaç arasında etkileşim kontrol et
+    Body: { "medicine1": "İlaç Adı 1", "medicine2": "İlaç Adı 2" }
+    """
     try:
-        # Dosyayı kaydet
-        filename = 'temp_prospectus.pdf'
-        filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-        file.save(filepath)
+        data = request.get_json()
+        medicine1_name = data.get('medicine1')
+        medicine2_name = data.get('medicine2')
         
-        # PDF'den metin çıkar
-        text = extract_text_from_pdf(filepath)
+        if not medicine1_name or not medicine2_name:
+            return jsonify({'error': 'İki ilaç adı gerekli'}), 400
         
-        # ChatGPT ile analiz et
-        analysis = analyze_with_gpt(text)
+        # İlaçları bul
+        medicines = load_medicines()
+        med1 = next((m for m in medicines if m['name'].lower() == medicine1_name.lower()), None)
+        med2 = next((m for m in medicines if m['name'].lower() == medicine2_name.lower()), None)
         
-        # Geçici dosyayı sil
-        try:
-            os.remove(filepath)
-        except:
-            pass
+        if not med1 or not med2:
+            return jsonify({'error': 'İlaçlar bulunamadı'}), 404
+        
+        # ⚠️ KONTROL: Aynı etken madde veya türevi ise kontrendike!
+        def normalize_ingredient(ingredient):
+            """Etken madde adını normalize et (tuz formlarını kaldır)"""
+            ing = ingredient.upper().strip()
+            # Tuz formlarını temizle
+            suffixes = [' SİTRAT', ' SITRAT', ' HİDROKLORÜR', ' HIDROKLORUR', ' SODYUM', 
+                       ' POTASYUM', ' SÜLFAT', ' SULFAT', ' FOSFAT', ' ASETAT', 
+                       ' FUMARAT', ' MALEAT', ' TARTRAT', ' LAKTAT', ' MONOHIDRAT', ' DIHIDRAT']
+            for suffix in suffixes:
+                if ing.endswith(suffix):
+                    ing = ing[:-len(suffix)].strip()
+            return ing
+        
+        ing1 = normalize_ingredient(med1['active_ingredient'])
+        ing2 = normalize_ingredient(med2['active_ingredient'])
+        
+        if ing1 == ing2:
+            return jsonify({
+                'success': True,
+                'medicine1': {
+                    'name': med1['name'],
+                    'active_ingredient': med1['active_ingredient'],
+                    'company': med1['company']
+                },
+                'medicine2': {
+                    'name': med2['name'],
+                    'active_ingredient': med2['active_ingredient'],
+                    'company': med2['company']
+                },
+                'interaction': {
+                    'interaction_exists': True,
+                    'same_drug': True,
+                    'risk_level': 'contraindicated',
+                    'mechanism': f'İki ilaç da aynı etken maddeyi içeriyor ({ing1}). Aynı ilacın farklı formülasyonlarının eşzamanlı kullanımı duplikasyon terapisine yol açar ve toksik seviyelere ulaşabilir.',
+                    'clinical_outcome': 'Ciddi toksisitet, overdoz riski, yan etkilerin şiddetlenmesi, organ hasarı riski. Kan seviyelerinde tehlikeli artış beklenir.',
+                    'action': 'KESİNLİKLE KAÇINILMALI! Bu ilaçlar asla birlikte kullanılmamalıdır. Doktor kontrolünde sadece biri tercih edilmelidir.',
+                    'references': ['İlaç prospektüsü: Aynı etken madde duplikasyonu kontrendikedir', 'Farmakokinetik: Toksik doz aşımı riski']
+                }
+            })
+        
+        # PDF yollarını çöz
+        kub1 = resolve_pdf_path(med1.get('kub_pdf'))
+        kub2 = resolve_pdf_path(med2.get('kub_pdf'))
+        if not kub1 or not kub2:
+            return jsonify({'error': 'PDF prospektüsler bulunamadı veya erişilemedi'}), 404
+        
+        # PDF'lerden metin çıkar
+        text1 = extract_text_from_pdf(kub1)
+        text2 = extract_text_from_pdf(kub2)
+        
+        # ChatGPT ile analiz et (ilaç adlarını da gönder)
+        interaction = analyze_drug_interactions(medicine1_name, text1, medicine2_name, text2)
         
         return jsonify({
             'success': True,
-            'analysis': analysis,
-            'extracted_text_preview': text[:500] + '...' if len(text) > 500 else text
+            'medicine1': {
+                'name': med1['name'],
+                'active_ingredient': med1['active_ingredient'],
+                'company': med1['company']
+            },
+            'medicine2': {
+                'name': med2['name'],
+                'active_ingredient': med2['active_ingredient'],
+                'company': med2['company']
+            },
+            'interaction': interaction
         })
         
     except Exception as e:
+        traceback.print_exc()
         return jsonify({'error': str(e)}), 500
 
+@app.route('/api/check-interaction-pdf', methods=['POST'])
+def check_interaction_pdf():
+    """
+    Yüklenen iki PDF prospektüsünü analiz et
+    """
+    text1 = None
+    text2 = None
+    tmp1_path = None
+    tmp2_path = None
+    
+    try:
+        # PDF dosyalarını al
+        if 'pdf1' not in request.files or 'pdf2' not in request.files:
+            return jsonify({'error': 'Her iki PDF dosyası gerekli'}), 400
+        
+        pdf1 = request.files['pdf1']
+        pdf2 = request.files['pdf2']
+        
+        if pdf1.filename == '' or pdf2.filename == '':
+            return jsonify({'error': 'PDF dosyaları seçilmedi'}), 400
+        
+        # Geçici olarak kaydet ve metin çıkar
+        import tempfile
+        
+        # PDF 1
+        with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as tmp1:
+            tmp1_path = tmp1.name
+            pdf1.save(tmp1_path)
+        
+        # PDF 1'den metin çıkar
+        text1 = extract_text_from_pdf(tmp1_path)
+        
+        # PDF 2
+        with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as tmp2:
+            tmp2_path = tmp2.name
+            pdf2.save(tmp2_path)
+        
+        # PDF 2'den metin çıkar
+        text2 = extract_text_from_pdf(tmp2_path)
+        
+        if not text1 or not text2:
+            return jsonify({'error': 'PDF\'lerden metin çıkarılamadı'}), 400
+        
+        # ChatGPT ile analiz et
+        medicine1_name = pdf1.filename.replace('.pdf', '')
+        medicine2_name = pdf2.filename.replace('.pdf', '')
+        
+        interaction = analyze_drug_interactions(medicine1_name, text1, medicine2_name, text2)
+        
+        return jsonify({
+            'success': True,
+            'interaction': interaction
+        })
+        
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'error': f'PDF analiz hatası: {str(e)}'}), 500
+    
+    finally:
+        # Geçici dosyaları temizle
+        try:
+            if tmp1_path and os.path.exists(tmp1_path):
+                os.unlink(tmp1_path)
+        except Exception:
+            pass
+        
+        try:
+            if tmp2_path and os.path.exists(tmp2_path):
+                os.unlink(tmp2_path)
+        except Exception:
+            pass
+
 if __name__ == '__main__':
-    print("Backend sunucusu başlatılıyor...")
-    print(f"Veri dosyası: {DATA_FILE}")
-    print(f"Upload klasörü: {UPLOAD_FOLDER}")
-    print(f"OpenAI API: {'✓ Yapılandırıldı' if client else '✗ API key bulunamadı'}")
+    print("\n" + "="*70)
+    print("🚀 İLAÇ ETKİLEŞİM ANALİZ SİSTEMİ")
+    print("="*70)
+    print(f"📊 Veri kaynağı: {JSON_FILE}")
+    print(f"🤖 OpenAI: {'✓ Yapılandırıldı' if client else '✗ API key bulunamadı'}")
+    
+    medicines = load_medicines()
+    print(f"💊 Yüklenen ilaç sayısı: {len(medicines)}")
+    
+    if medicines:
+        downloaded = sum(1 for m in medicines if m.get('kub_downloaded'))
+        print(f"📥 PDF'i indirilmiş: {downloaded}/{len(medicines)}")
+    
+    print("="*70 + "\n")
+    
     app.run(debug=True, host='127.0.0.1', port=5000)

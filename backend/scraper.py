@@ -4,6 +4,8 @@ import time
 import json
 import os
 import re
+import argparse
+import csv
 from urllib.parse import urljoin
 
 class TITCKScraper:
@@ -115,20 +117,39 @@ class TITCKScraper:
         except Exception as e:
             return {'success': False, 'error': str(e)}
     
-    def scrape_all(self, max_records=None):
-        """Tüm ilaçları scrape et"""
+    def scrape_all(self, max_records=None, batch_size=100, batch_sleep=1.0, pdf_sleep=0.3):
+        """Tüm ilaçları scrape et. İnterrupt durumunda kısmi veriyi korumak için her batch sonrası kaydeder."""
         print("\n" + "="*70)
         print("🚀 TİTCK SCRAPER BAŞLATILDI")
         print("="*70 + "\n")
         
         all_medicines = []
         start = 0
-        batch_size = 100
         total_downloaded_kub = 0
         total_downloaded_kt = 0
         total_skipped = 0
         total_errors = 0
         
+        # Çıktı dosya yolları
+        output_file = os.path.join(self.data_folder, 'titck_medicines.json')
+        csv_file = os.path.join(self.data_folder, 'titck_medicines.csv')
+
+        def save_outputs(records):
+            """JSON ve CSV'yi atomik yazar; kısmi sonuçları korur."""
+            if not records:
+                return
+            tmp_json = output_file + ".tmp"
+            with open(tmp_json, 'w', encoding='utf-8') as f:
+                json.dump(records, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_json, output_file)
+
+            tmp_csv = csv_file + ".tmp"
+            with open(tmp_csv, 'w', newline='', encoding='utf-8-sig') as f:
+                writer = csv.DictWriter(f, fieldnames=records[0].keys())
+                writer.writeheader()
+                writer.writerows(records)
+            os.replace(tmp_csv, csv_file)
+
         # İlk batch'i çek
         first_batch = self.scrape_ajax_data(start=0, length=batch_size)
         
@@ -193,7 +214,7 @@ class TITCKScraper:
                     else:
                         print(f"      ❌ Küb hatası: {result.get('error')}")
                         total_errors += 1
-                    time.sleep(0.3)
+                    time.sleep(pdf_sleep)
                 
                 # Kt PDF indir
                 if medicine['kt_pdf_url']:
@@ -209,26 +230,15 @@ class TITCKScraper:
                     else:
                         print(f"      ❌ Kt hatası: {result.get('error')}")
                         total_errors += 1
-                    time.sleep(0.3)
+                    time.sleep(pdf_sleep)
                 
                 all_medicines.append(medicine)
             
             start += current_batch_size
-            time.sleep(1)
+            time.sleep(batch_sleep)
         
-        # JSON olarak kaydet
-        output_file = os.path.join(self.data_folder, 'titck_medicines.json')
-        with open(output_file, 'w', encoding='utf-8') as f:
-            json.dump(all_medicines, f, ensure_ascii=False, indent=2)
-        
-        # CSV olarak da kaydet
-        import csv
-        csv_file = os.path.join(self.data_folder, 'titck_medicines.csv')
-        if all_medicines:
-            with open(csv_file, 'w', newline='', encoding='utf-8-sig') as f:
-                writer = csv.DictWriter(f, fieldnames=all_medicines[0].keys())
-                writer.writeheader()
-                writer.writerows(all_medicines)
+            # Kısmi sonucu kaydet (batch sonunda)
+            save_outputs(all_medicines)
         
         # Özet
         print("\n" + "="*70)
@@ -244,12 +254,24 @@ class TITCKScraper:
         print(f"📁 PDF Klasörü: {self.pdf_folder}")
         print("="*70 + "\n")
         
+        # Final kayıt
+        save_outputs(all_medicines)
         return all_medicines
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description="TİTCK scraper")
+    parser.add_argument('--max', type=int, default=None, help='Çekilecek maksimum ilaç sayısı (None = hepsi)')
+    parser.add_argument('--batch-size', type=int, default=100, help='AJAX batch boyutu (varsayılan 100)')
+    parser.add_argument('--sleep', type=float, default=1.0, help='Her batch sonrası bekleme (saniye)')
+    parser.add_argument('--pdf-sleep', type=float, default=0.3, help='Her PDF indirme sonrası bekleme (saniye)')
+    args = parser.parse_args()
+
     scraper = TITCKScraper()
-    
-    print("⚠️  TEST MODU: İlk 5 ilaç scraped olacak")
-    print("Tüm ilaçlar için: scraper.scrape_all(max_records=None)\n")
-    
-    results = scraper.scrape_all(max_records=5)
+
+    # Varsayılan: tüm ilaçları çek (max=None). İstersen --max 50 gibi sınır koy.
+    scraper.scrape_all(
+        max_records=args.max,
+        batch_size=args.batch_size,
+        batch_sleep=args.sleep,
+        pdf_sleep=args.pdf_sleep
+    )
